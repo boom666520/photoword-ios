@@ -56,10 +56,10 @@ final class CutoutService {
         var sq = CutoutService.square(firstBox, 1.18)
 
         // 第二遍：在 ROI 上重抠，取较小值
-        let px = Int(sq.minX * CGFloat(wW))
-        let py = Int(sq.minY * CGFloat(wH))
-        let pw = max(8, Int(sq.width * CGFloat(wW)))
-        let ph = max(8, Int(sq.height * CGFloat(wH)))
+        let px = max(0, min(wW - 8, Int(sq.minX * CGFloat(wW))))
+        let py = max(0, min(wH - 8, Int(sq.minY * CGFloat(wH))))
+        let pw = max(8, min(wW - px, Int(sq.width * CGFloat(wW))))
+        let ph = max(8, min(wH - py, Int(sq.height * CGFloat(wH))))
         if let roi = work.cropping(to: CGRect(x: px, y: py, width: pw, height: ph)),
            let fine = mask(for: roi) {
             alpha = CutoutService.mergeFine(alpha, fine, sq, S)
@@ -78,8 +78,8 @@ final class CutoutService {
         }
 
         // 320 空间的 alpha 子区域 -> outSize
-        let local = CutoutService.subAlpha(alpha, S, sq)
-        let alphaBig = CutoutService.resample(local, S, outSize)
+        let sub = CutoutService.subAlpha(alpha, S, sq)
+        let alphaBig = CutoutService.resample(sub.data, sub.side, outSize)
 
         let edge = max(7, Int(Double(outSize) * 0.016))
         let outline = CutoutService.dilate(alphaBig, outSize, outSize, edge)
@@ -110,6 +110,10 @@ final class CutoutService {
             try interp.copy(data, toInputAt: 0)
             try interp.invoke()
             let out = try interp.output(at: 0)
+            guard out.data.count >= S * S * MemoryLayout<Float>.size else {
+                print("[cutout] unexpected output size \(out.data.count)")
+                return nil
+            }
             var raw = [Float](repeating: 0, count: S * S)
             out.data.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
                 if let p = buf.bindMemory(to: Float.self).baseAddress {
@@ -130,9 +134,10 @@ final class CutoutService {
             var alpha = [UInt8](repeating: 0, count: S * S)
             for i in 0..<(S * S) {
                 var t = (raw[i] - t0) / (t1 - t0)
+                if !t.isFinite { t = 0 }
                 if t < 0 { t = 0 }
                 if t > 1 { t = 1 }
-                alpha[i] = UInt8(t * 255)
+                alpha[i] = UInt8((t * 255).rounded())
             }
 
             CutoutService.edgeFade(&alpha, S, max(2, S * 3 / 200))
@@ -237,10 +242,10 @@ final class CutoutService {
         return out
     }
 
-    static func subAlpha(_ alpha: [UInt8], _ S: Int, _ sq: CGRect) -> [UInt8] {
-        let x0 = max(0, Int(sq.minX * CGFloat(S)))
-        let y0 = max(0, Int(sq.minY * CGFloat(S)))
-        let side = max(1, Int(sq.width * CGFloat(S)))
+    static func subAlpha(_ alpha: [UInt8], _ S: Int, _ sq: CGRect) -> (data: [UInt8], side: Int) {
+        let x0 = max(0, min(S - 1, Int(sq.minX * CGFloat(S))))
+        let y0 = max(0, min(S - 1, Int(sq.minY * CGFloat(S))))
+        let side = max(1, min(S - x0, min(S - y0, Int(sq.width * CGFloat(S)))))
         var out = [UInt8](repeating: 0, count: side * side)
         for y in 0..<side {
             for x in 0..<side {
@@ -249,7 +254,7 @@ final class CutoutService {
                 out[y * side + x] = alpha[sy * S + sx]
             }
         }
-        return out
+        return (out, side)
     }
 
     static func resample(_ src: [UInt8], _ srcSide: Int, _ dstSide: Int) -> [UInt8] {
@@ -318,6 +323,14 @@ final class CutoutService {
             out[i] = 0
         }
         return out
+    }
+
+    /// Double -> UInt8 的安全转换（NaN / 溢出都会 fatalError）
+    static func byte(_ v: Double) -> UInt8 {
+        if !v.isFinite { return 0 }
+        if v <= 0 { return 0 }
+        if v >= 255 { return 255 }
+        return UInt8(v.rounded())
     }
 
     static func dilate(_ alpha: [UInt8], _ w: Int, _ h: Int, _ r: Int) -> [UInt8] {
@@ -424,10 +437,10 @@ final class CutoutService {
                 }
 
                 if aa > 0 {
-                    out[o] = UInt8(min(255, max(0, ar)))
-                    out[o + 1] = UInt8(min(255, max(0, ag)))
-                    out[o + 2] = UInt8(min(255, max(0, ab)))
-                    out[o + 3] = UInt8(min(255, max(0, aa * 255)))
+                    out[o] = CutoutService.byte(ar)
+                    out[o + 1] = CutoutService.byte(ag)
+                    out[o + 2] = CutoutService.byte(ab)
+                    out[o + 3] = CutoutService.byte(aa * 255)
                 }
             }
         }
