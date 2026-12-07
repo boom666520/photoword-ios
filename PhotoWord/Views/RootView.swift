@@ -8,6 +8,10 @@ struct RootView: View {
     @State private var showCamera = false
     @State private var showLibrary = false
     @State private var processing = false
+    @State private var procPhoto: UIImage?
+    @State private var procMask: UIImage?
+    @State private var procProgress: Double = 0
+    @State private var procTitle = "正在识别主体"
 
     @State private var resultPhoto: UIImage?
     @State private var resultCut: CutoutResult?
@@ -31,17 +35,16 @@ struct RootView: View {
             }
 
             if processing {
-                Color.paper.ignoresSafeArea()
-                VStack(spacing: 16) {
-                    ProgressView().progressViewStyle(.circular).tint(.moss)
-                    Text("正在把它撕下来…")
-                        .font(.system(size: 14))
-                        .foregroundStyle(Color.subInk)
-                }
+                ProcessingView(photo: procPhoto, mask: procMask,
+                               progress: procProgress, title: procTitle)
+                    .transition(.opacity)
+                    .zIndex(2)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            BottomBar(tab: $tab, onShoot: { showCamera = true })
+            if !processing {
+                BottomBar(tab: $tab, onShoot: { showCamera = true })
+            }
         }
         .fullScreenCover(isPresented: $showCamera) {
             ImagePicker(source: .camera) { img in
@@ -66,25 +69,42 @@ struct RootView: View {
     }
 
     private func handle(_ image: UIImage) {
-        processing = true
+        let upright = CutoutService.flatten(image)
+        procPhoto = upright
+        procMask = nil
+        procProgress = 0.04
+        procTitle = "正在读取照片"
+        withAnimation(.easeOut(duration: 0.2)) { processing = true }
+
         DispatchQueue.global(qos: .userInitiated).async {
-            let cut = CutoutService.shared.cutout(image)
-            var subject = image
+            let cut = CutoutService.shared.cutout(upright) { stage in
+                DispatchQueue.main.async {
+                    if let m = stage.mask { procMask = m }
+                    procProgress = stage.progress
+                    procTitle = stage.title
+                }
+            }
+            var subject = upright
             if let box = cut?.box {
-                subject = RootView.crop(image, normalized: box)
+                subject = RootView.crop(upright, normalized: box)
             }
             let guesses = ClassifierService.shared.classify(subject, topK: 5)
             DispatchQueue.main.async {
-                resultPhoto = image
-                resultCut = cut
-                resultGuesses = guesses
-                processing = false
-                showResult = true
+                procProgress = 1
+                procTitle = "好了"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                    resultPhoto = upright
+                    resultCut = cut
+                    resultGuesses = guesses
+                    withAnimation(.easeIn(duration: 0.18)) { processing = false }
+                    showResult = true
+                }
             }
         }
     }
 
     static func crop(_ image: UIImage, normalized: CGRect) -> UIImage {
+        let image = CutoutService.flatten(image)
         guard let cg = image.cgImage else { return image }
         let w = CGFloat(cg.width), h = CGFloat(cg.height)
         let rect = CGRect(x: normalized.minX * w, y: normalized.minY * h,
