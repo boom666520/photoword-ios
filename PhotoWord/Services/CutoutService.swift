@@ -216,6 +216,10 @@ final class CutoutService {
                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return cg }
         ctx.interpolationQuality = .high
+        // 必须翻转：CGImage 原点在左上，CGContext 在左下，不翻转会整张上下颠倒，
+        // 后续 box 与 cropping 的坐标就对不上（贴纸会翻 180°、只抠到半个主体）
+        ctx.translateBy(x: 0, y: CGFloat(nh))
+        ctx.scaleBy(x: 1, y: -1)
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: nw, height: nh))
         return ctx.makeImage() ?? cg
     }
@@ -255,15 +259,18 @@ final class CutoutService {
         let y0 = max(0, by0), y1 = min(S, by1)
         let x0 = max(0, bx0), x1 = min(S, bx1)
         if y0 >= y1 || x0 >= x1 { return out }
+        let guardBand = max(2, S / 60)   // ROI 边缘 5 像素内不采信第二遍结果
         for y in y0..<y1 {
             for x in x0..<x1 {
+                if x - x0 < guardBand || x1 - x - 1 < guardBand { continue }
+                if y - y0 < guardBand || y1 - y - 1 < guardBand { continue }
                 let u = Double(x - bx0) / Double(bw) * Double(S - 1)
                 let v = Double(y - by0) / Double(bh) * Double(S - 1)
                 let fx = min(S - 1, max(0, Int(u)))
                 let fy = min(S - 1, max(0, Int(v)))
                 let fv = fine[fy * S + fx]
                 let idx = y * S + x
-                out[idx] = min(out[idx], fv)
+                if fv < out[idx] { out[idx] = fv }
             }
         }
         return out
