@@ -100,7 +100,7 @@ final class CutoutService {
         // 320 空间的 alpha 子区域 -> outSize
         let sub = CutoutService.subAlpha(alpha, S, sq)
         var alphaBig = CutoutService.resample(sub.data, sub.side, outSize)
-        alphaBig = CutoutService.boxBlur(alphaBig, outSize, outSize, 1)   // 抹掉放大后的阶梯
+        alphaBig = CutoutService.boxBlur(alphaBig, outSize, outSize, 2)   // 抹掉放大后的阶梯
 
         // 白边：以硬阈值轮廓为基准，两次半程膨胀近似圆形，比单次方形核圆润
         let hard = alphaBig.map { $0 >= 110 ? $0 : 0 }
@@ -168,8 +168,9 @@ final class CutoutService {
             }
 
             CutoutService.edgeFade(&alpha, S, max(2, S * 3 / 200))
-            alpha = CutoutService.largestParts(alpha, S, 0.10)
-            alpha = CutoutService.open(alpha, S, 1)   // 去掉细长"尾巴"和毛刺
+            alpha = CutoutService.largestParts(alpha, S, 0.55)
+            alpha = CutoutService.open(alpha, S, 1)   // 去掉细长"尾巴"
+            alpha = CutoutService.median3(alpha, S, S) // 压掉边缘锯齿
             return alpha
         } catch {
             print("[cutout] infer failed: \(error)")
@@ -380,6 +381,27 @@ final class CutoutService {
         if v <= 0 { return 0 }
         if v >= 255 { return 255 }
         return UInt8(v.rounded())
+    }
+
+    static func median3(_ a: [UInt8], _ w: Int, _ h: Int) -> [UInt8] {
+        var out = a
+        var v = [UInt8](repeating: 0, count: 9)
+        for y in 0..<h {
+            for x in 0..<w {
+                var k = 0
+                for dy in -1...1 {
+                    let yy = min(h - 1, max(0, y + dy))
+                    for dx in -1...1 {
+                        let xx = min(w - 1, max(0, x + dx))
+                        v[k] = a[yy * w + xx]
+                        k += 1
+                    }
+                }
+                v.sort()
+                out[y * w + x] = v[4]
+            }
+        }
+        return out
     }
 
     static func erode(_ alpha: [UInt8], _ w: Int, _ h: Int, _ r: Int) -> [UInt8] {
