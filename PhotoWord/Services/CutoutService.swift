@@ -54,7 +54,7 @@ final class CutoutService {
 
     func cutout(_ input: UIImage, onStage: ((CutoutStage) -> Void)? = nil) -> CutoutResult? {
         prepare()
-        report(onStage, 0.10, "正在识别主体", nil)
+        CutoutService.report(onStage, 0.10, "正在识别主体", nil)
         let upright = CutoutService.flatten(input)
         guard interpreter != nil, let cg = upright.cgImage else { return nil }
 
@@ -63,7 +63,7 @@ final class CutoutService {
 
         guard var alpha = mask(for: work) else { return nil }
         guard let firstBox = CutoutService.box(of: alpha, S) else { return nil }
-        report(onStage, 0.40, "已找到主体，正在精修边缘", CutoutService.maskImage(alpha, S))
+        CutoutService.report(onStage, 0.40, "已找到主体，正在精修边缘", CutoutService.maskImage(alpha, S))
 
         // 主体占比校验
         var solid = 0
@@ -83,7 +83,7 @@ final class CutoutService {
            let fine = mask(for: roi) {
             alpha = CutoutService.mergeFine(alpha, fine, sq, S)
         }
-        report(onStage, 0.66, "边缘收窄中", CutoutService.maskImage(alpha, S))
+        CutoutService.report(onStage, 0.66, "边缘收窄中", CutoutService.maskImage(alpha, S))
 
         // 输出尺寸
         let boxPx = max(64, Int(sq.width * CGFloat(wW)))
@@ -109,7 +109,7 @@ final class CutoutService {
         var outline = CutoutService.dilate(hard, outSize, outSize, half)
         outline = CutoutService.dilate(outline, outSize, outSize, half)
 
-        report(onStage, 0.86, "正在把它撕下来", CutoutService.maskImage(alpha, S))
+        CutoutService.report(onStage, 0.86, "正在把它撕下来", CutoutService.maskImage(alpha, S))
 
         guard let sticker = CutoutService.compose(rgb: rgb, alpha: alphaBig,
                                                   outline: outline, size: outSize) else {
