@@ -2,6 +2,12 @@ import Foundation
 import UIKit
 import TensorFlowLite
 
+struct CutoutStage {
+    let progress: Double
+    let title: String
+    let mask: UIImage?      // 正方形，对应整图拉伸
+}
+
 struct CutoutResult {
     let sticker: UIImage
     let box: CGRect          // 原图归一化坐标
@@ -36,15 +42,28 @@ final class CutoutService {
 
     // MARK: - 对外入口
 
-    func cutout(_ image: UIImage) -> CutoutResult? {
+    /// iPhone 相机的 cgImage 是传感器姿态，必须按 EXIF 方向重绘成 upright
+    static func flatten(_ image: UIImage) -> UIImage {
+        if image.imageOrientation == .up { return image }
+        let fmt = UIGraphicsImageRendererFormat.default()
+        fmt.scale = image.scale
+        fmt.opaque = false
+        let r = UIGraphicsImageRenderer(size: image.size, format: fmt)
+        return r.image { _ in image.draw(in: CGRect(origin: .zero, size: image.size)) }
+    }
+
+    func cutout(_ input: UIImage, onStage: ((CutoutStage) -> Void)? = nil) -> CutoutResult? {
         prepare()
-        guard interpreter != nil, let cg = image.cgImage else { return nil }
+        report(onStage, 0.10, "正在识别主体", nil)
+        let upright = CutoutService.flatten(input)
+        guard interpreter != nil, let cg = upright.cgImage else { return nil }
 
         let work = CutoutService.downscale(cg, maxSide: 1200)
         let wW = work.width, wH = work.height
 
         guard var alpha = mask(for: work) else { return nil }
         guard let firstBox = CutoutService.box(of: alpha, S) else { return nil }
+        report(onStage, 0.40, "已找到主体，正在精修边缘", CutoutService.maskImage(alpha, S))
 
         // 主体占比校验
         var solid = 0
@@ -64,6 +83,7 @@ final class CutoutService {
            let fine = mask(for: roi) {
             alpha = CutoutService.mergeFine(alpha, fine, sq, S)
         }
+        report(onStage, 0.66, "边缘收窄中", CutoutService.maskImage(alpha, S))
 
         // 输出尺寸
         let boxPx = max(64, Int(sq.width * CGFloat(wW)))
@@ -79,10 +99,17 @@ final class CutoutService {
 
         // 320 空间的 alpha 子区域 -> outSize
         let sub = CutoutService.subAlpha(alpha, S, sq)
-        let alphaBig = CutoutService.resample(sub.data, sub.side, outSize)
+        var alphaBig = CutoutService.resample(sub.data, sub.side, outSize)
+        alphaBig = CutoutService.boxBlur(alphaBig, outSize, outSize, 1)   // 抹掉放大后的阶梯
 
-        let edge = max(7, Int(Double(outSize) * 0.016))
-        let outline = CutoutService.dilate(alphaBig, outSize, outSize, edge)
+        // 白边：以硬阈值轮廓为基准，两次半程膨胀近似圆形，比单次方形核圆润
+        let hard = alphaBig.map { $0 >= 110 ? $0 : 0 }
+        let edge = max(4, Int(Double(outSize) * 0.0115))
+        let half = max(1, edge / 2)
+        var outline = CutoutService.dilate(hard, outSize, outSize, half)
+        outline = CutoutService.dilate(outline, outSize, outSize, half)
+
+        report(onStage, 0.86, "正在把它撕下来", CutoutService.maskImage(alpha, S))
 
         guard let sticker = CutoutService.compose(rgb: rgb, alpha: alphaBig,
                                                   outline: outline, size: outSize) else {
@@ -142,6 +169,7 @@ final class CutoutService {
 
             CutoutService.edgeFade(&alpha, S, max(2, S * 3 / 200))
             alpha = CutoutService.largestParts(alpha, S, 0.10)
+            alpha = CutoutService.open(alpha, S, 1)   // 去掉细长"尾巴"和毛刺
             return alpha
         } catch {
             print("[cutout] infer failed: \(error)")
@@ -211,12 +239,11 @@ final class CutoutService {
     static func square(_ r: CGRect, _ factor: CGFloat) -> CGRect {
         let side = max(r.width, r.height) * factor
         let cx = r.midX, cy = r.midY
-        var x = cx - side / 2, y = cy - side / 2
-        if x < 0 { x = 0 }
-        if y < 0 { y = 0 }
-        if x + side > 1 { x = 1 - side }
-        if y + side > 1 { y = 1 - side }
-        return CGRect(x: x, y: y, width: min(1, side), height: min(1, side))
+        let s = min(1, side)
+        var x = cx - s / 2, y = cy - s / 2
+        x = max(0, min(1 - s, x))
+        y = max(0, min(1 - s, y))
+        return CGRect(x: x, y: y, width: s, height: s)
     }
 
     /// 把第二遍 mask（覆盖 sq 区域）与第一遍取较小值
@@ -257,15 +284,30 @@ final class CutoutService {
         return (out, side)
     }
 
+    /// 双线性放大：最近邻会把 320 的边放大成阶梯，这是贴纸边缘发毛的主因
     static func resample(_ src: [UInt8], _ srcSide: Int, _ dstSide: Int) -> [UInt8] {
         if srcSide == dstSide { return src }
         var out = [UInt8](repeating: 0, count: dstSide * dstSide)
-        let scale = Double(srcSide) / Double(dstSide)
+        let scale = Double(srcSide - 1) / Double(max(1, dstSide - 1))
         for y in 0..<dstSide {
-            let sy = min(srcSide - 1, Int(Double(y) * scale))
+            let fy = Double(y) * scale
+            var y0 = Int(fy)
+            if y0 < 0 { y0 = 0 }
+            if y0 > srcSide - 1 { y0 = srcSide - 1 }
+            let y1 = min(srcSide - 1, y0 + 1)
+            let ty = fy - Double(y0)
             for x in 0..<dstSide {
-                let sx = min(srcSide - 1, Int(Double(x) * scale))
-                out[y * dstSide + x] = src[sy * srcSide + sx]
+                let fx = Double(x) * scale
+                var x0 = Int(fx)
+                if x0 < 0 { x0 = 0 }
+                if x0 > srcSide - 1 { x0 = srcSide - 1 }
+                let x1 = min(srcSide - 1, x0 + 1)
+                let tx = fx - Double(x0)
+                let a = Double(src[y0 * srcSide + x0]), b = Double(src[y0 * srcSide + x1])
+                let c = Double(src[y1 * srcSide + x0]), d = Double(src[y1 * srcSide + x1])
+                let top = a + (b - a) * tx
+                let bot = c + (d - c) * tx
+                out[y * dstSide + x] = byte(top + (bot - top) * ty)
             }
         }
         return out
@@ -331,6 +373,64 @@ final class CutoutService {
         if v <= 0 { return 0 }
         if v >= 255 { return 255 }
         return UInt8(v.rounded())
+    }
+
+    static func erode(_ alpha: [UInt8], _ w: Int, _ h: Int, _ r: Int) -> [UInt8] {
+        if r <= 0 { return alpha }
+        var tmp = [UInt8](repeating: 0, count: w * h)
+        var out = [UInt8](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                var m: UInt8 = 255
+                let x0 = max(0, x - r), x1 = min(w - 1, x + r)
+                for k in x0...x1 where alpha[y * w + k] < m { m = alpha[y * w + k] }
+                tmp[y * w + x] = m
+            }
+        }
+        for y in 0..<h {
+            let y0 = max(0, y - r), y1 = min(h - 1, y + r)
+            for x in 0..<w {
+                var m: UInt8 = 255
+                for k in y0...y1 where tmp[k * w + x] < m { m = tmp[k * w + x] }
+                out[y * w + x] = m
+            }
+        }
+        return out
+    }
+
+    /// 开运算：腐蚀再膨胀，削掉细长突出（鼠标线那种"尾巴"）
+    static func open(_ a: [UInt8], _ S: Int, _ r: Int) -> [UInt8] {
+        guard r > 0 else { return a }
+        let e = erode(a, S, S, r)
+        var solid = 0
+        for v in e where v > 128 { solid += 1 }
+        if solid < 60 { return a }          // 主体太细，别削没了
+        return dilate(e, S, S, r)
+    }
+
+    static func report(_ cb: ((CutoutStage) -> Void)?, _ p: Double, _ t: String, _ m: UIImage?) {
+        cb?(CutoutStage(progress: p, title: t, mask: m))
+    }
+
+    /// 把 alpha 染成主题绿，供加工页叠加预览
+    static func maskImage(_ alpha: [UInt8], _ S: Int) -> UIImage? {
+        var rgba = [UInt8](repeating: 0, count: S * S * 4)
+        for i in 0..<(S * S) {
+            let a = alpha[i]
+            if a == 0 { continue }
+            let o = i * 4
+            rgba[o] = 79
+            rgba[o + 1] = 122
+            rgba[o + 2] = 98
+            rgba[o + 3] = byte(Double(a) * 0.62)
+        }
+        guard let provider = CGDataProvider(data: Data(rgba) as CFData) else { return nil }
+        guard let cg = CGImage(width: S, height: S, bitsPerComponent: 8, bitsPerPixel: 32,
+                               bytesPerRow: S * 4, space: CGColorSpaceCreateDeviceRGB(),
+                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                               provider: provider, decode: nil, shouldInterpolate: true,
+                               intent: .defaultIntent) else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     static func dilate(_ alpha: [UInt8], _ w: Int, _ h: Int, _ r: Int) -> [UInt8] {
