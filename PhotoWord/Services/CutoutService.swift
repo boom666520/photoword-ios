@@ -100,7 +100,7 @@ final class CutoutService {
         // 320 空间的 alpha 子区域 -> outSize
         let sub = CutoutService.subAlpha(alpha, S, sq)
         var alphaBig = CutoutService.resample(sub.data, sub.side, outSize)
-        alphaBig = CutoutService.boxBlur(alphaBig, outSize, outSize, 2)   // 抹掉放大后的阶梯
+        alphaBig = CutoutService.boxBlur(alphaBig, outSize, outSize, 1)   // 抹掉放大后的阶梯
 
         // 白边：以硬阈值轮廓为基准，两次半程膨胀近似圆形，比单次方形核圆润
         let hard = alphaBig.map { $0 >= 110 ? $0 : 0 }
@@ -156,8 +156,9 @@ final class CutoutService {
             }
             if hi - lo < 0.10 { return nil }
 
-            let t0 = lo + (hi - lo) * 0.32
-            let t1 = lo + (hi - lo) * 0.66
+            // 阈值不能太高：网球的白/灰接缝、浅色边缘会被当背景削掉
+            let t0 = lo + (hi - lo) * 0.20
+            let t1 = lo + (hi - lo) * 0.55
             var alpha = [UInt8](repeating: 0, count: S * S)
             for i in 0..<(S * S) {
                 var t = (raw[i] - t0) / (t1 - t0)
@@ -271,7 +272,9 @@ final class CutoutService {
                 let fy = min(S - 1, max(0, Int(v)))
                 let fv = fine[fy * S + fx]
                 let idx = y * S + x
-                if fv < out[idx] { out[idx] = fv }
+                let floorV = UInt8(Double(base[idx]) * 0.75)   // 第二遍的收缩有下限
+                let shrink = max(fv, floorV)
+                if shrink < out[idx] { out[idx] = shrink }
             }
         }
         return out
